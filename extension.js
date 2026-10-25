@@ -3,13 +3,13 @@ import Meta from 'gi://Meta';
 import GLib from 'gi://GLib';
 import Gio from 'gi://Gio';
 
-const RUN_DELAY_MS = 100; 
+const RUN_DELAY_MS = 50;
 
 export default class HideTitlebar extends Extension {
     enable() {
         this._settings = this.getSettings();
-        this._applied = new Set();     
-        this._tracked = new Map();     
+        this._applied = new Set();
+        this._tracked = new Map();
         this._timeouts = new Set();
 
         this._createdId = global.display.connect('window-created',
@@ -31,11 +31,12 @@ export default class HideTitlebar extends Extension {
             this._settingsId = 0;
         }
 
-        for (const [window, [titleId, unmanagedId]] of this._tracked) {
-            try {
-                window.disconnect(titleId);
-                window.disconnect(unmanagedId);
-            } catch (e) {}
+        for (const [window, ids] of this._tracked) {
+            for (const id of ids) {
+                try {
+                    window.disconnect(id);
+                } catch (e) {}
+            }
         }
         this._tracked.clear();
 
@@ -49,14 +50,13 @@ export default class HideTitlebar extends Extension {
     _track(window) {
         if (!window || this._tracked.has(window))
             return;
-        if (window.get_client_type() !== Meta.WindowClientType.X11)
-            return;
 
-        const titleId = window.connect('notify::title', () => this._check(window));
-        const unmanagedId = window.connect('unmanaged', () => {
-            this._tracked.delete(window);
-        });
-        this._tracked.set(window, [titleId, unmanagedId]);
+        const ids = [
+            window.connect('notify::title', () => this._check(window)),
+            window.connect('notify::wm-class', () => this._check(window)),
+            window.connect('unmanaged', () => this._tracked.delete(window)),
+        ];
+        this._tracked.set(window, ids);
 
         this._check(window);
     }
@@ -68,6 +68,8 @@ export default class HideTitlebar extends Extension {
 
     _check(window) {
         const title = (window.get_title() ?? '').toLowerCase();
+        const appClass = (window.get_wm_class() ?? '').toLowerCase();
+        const appId = (window.get_gtk_application_id() ?? '').toLowerCase();
         const targets = this._settings.get_value('targets').deep_unpack();
 
         for (const [pattern, command] of targets) {
@@ -75,7 +77,9 @@ export default class HideTitlebar extends Extension {
                 continue;
 
             const needle = pattern.toLowerCase();
-            if (!title.includes(needle))
+            if (!title.includes(needle) &&
+                !appClass.includes(needle) &&
+                !appId.includes(needle))
                 continue;
 
             const key = `${window.get_stable_sequence()}:${pattern}`;
@@ -83,17 +87,29 @@ export default class HideTitlebar extends Extension {
                 continue;
             this._applied.add(key);
 
-            this._runLater(command);
+            this._applyLater(window, command);
         }
     }
 
-    _runLater(command) {
+    _applyLater(window, command) {
         const id = GLib.timeout_add(GLib.PRIORITY_DEFAULT, RUN_DELAY_MS, () => {
             this._timeouts.delete(id);
-            this._run(command);
+            this._apply(window, command);
             return GLib.SOURCE_REMOVE;
         });
         this._timeouts.add(id);
+    }
+
+    _apply(window, command) {
+        if (window.get_client_type() === Meta.WindowClientType.WAYLAND) {
+            try {
+                window.make_fullscreen();
+            } catch (e) {
+                console.error(`[hide-titlebar] fullscreen failed: ${e.message}`);
+            }
+        } else {
+            this._run(command);
+        }
     }
 
     _run(command) {
