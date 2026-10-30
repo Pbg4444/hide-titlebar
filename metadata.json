@@ -1,8 +1,7 @@
 {
   "name": "Hide Titlebar",
-  "description": "Extension to hide the titlebar for apps.",
+  "description": "Hides the titlebar for certain apps.",
   "uuid": "hide-titlebar@pbg4444",
   "shell-version": ["50"],
-  "url": "https://github.com/Pbg4444",
   "settings-schema": "org.gnome.shell.extensions.hide-titlebar"
 }

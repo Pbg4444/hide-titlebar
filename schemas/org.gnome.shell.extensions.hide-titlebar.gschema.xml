@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<schemalist>
+  <schema id="org.gnome.shell.extensions.hide-titlebar" path="/org/gnome/shell/extensions/hide-titlebar/">
+    <key name="windows" type="as">
+      <default>['*Unity*', '*GT: New Horizons*', '*Minecraft*', '*Cleanroom*', '*Divine*', '*VIA*']</default>
+    </key>
+  </schema>
+</schemalist>
