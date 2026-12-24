@@ -1,158 +1,107 @@
-import { Extension } from 'resource:///org/gnome/shell/extensions/extension.js';
-import Meta from 'gi://Meta';
 import GLib from 'gi://GLib';
-import Gio from 'gi://Gio';
+import Meta from 'gi://Meta';
 import Shell from 'gi://Shell';
 
-const LOG_PREFIX = '[hide-titlebar]';
-const KEY = 'windows';
-const RUN_DELAY_MS = 50;
+import { Extension } from 'resource:///org/gnome/shell/extensions/extension.js';
 
-const patternCache = new Map();
+import { createNameMatcher, normalizeName } from './lib/patterns.js';
 
-const attempt = (fn, fallback) => {
-  try {
-    return fn();
-  } catch {
-    return fallback;
-  }
+const WINDOWS_KEY = 'windows';
+
+// Gives new windows time to finish their own setup first.
+const APPLY_DELAY_MS = 50;
+
+const windowNames = window => {
+  const app = Shell.WindowTracker.get_default().get_window_app(window);
+  return [
+    window.get_title(),
+    window.get_wm_class(),
+    window.get_gtk_application_id(),
+    app?.get_id(),
+    app?.get_name(),
+  ].map(normalizeName).filter(Boolean);
 };
 
-const normalize = value => (value ?? '').trim().toLowerCase().replace(/\.desktop$/, '');
-
-const normalizePattern = value => {
-  const lowered = (value ?? '').trim().toLowerCase();
-  const stripped = lowered.replace(/\.desktop$/, '');
-  return /^[*?]*$/.test(stripped) ? lowered : stripped;
+const fillsDisplay = window => {
+  const [width, height] = global.display.get_size();
+  const rect = window.frame_rect_to_client_rect(window.get_frame_rect());
+  return rect.width >= width && rect.height >= height;
 };
 
-const compilePattern = pattern => {
-  let regex = patternCache.get(pattern);
-  if (!regex) {
-    const source = pattern
-      .replace(/[.+^${}()|[\]\\]/g, '\\$&')
-      .replace(/\*/g, '.*')
-      .replace(/\?/g, '.');
-    regex = new RegExp(`^${source}$`, 'is');
-    patternCache.set(pattern, regex);
-  }
-  return regex;
-};
-
-const compilePatterns = values => values.map(normalizePattern).filter(Boolean).map(compilePattern);
-
-const isWayland = window => window.get_client_type() === Meta.WindowClientType.WAYLAND;
-
-const fullscreenWithWmctrl = title =>
-  Gio.Subprocess.new(['wmctrl', '-r', title, '-b', 'add,fullscreen'], Gio.SubprocessFlags.NONE);
+// Mutter refuses fullscreen requests from X11 dialogs and fixed-size windows
+// such as splash screens, but make_fullscreen() skips that check.
+const canFullscreen = window =>
+  window.get_client_type() !== Meta.WindowClientType.X11 ||
+  (window.get_window_type() === Meta.WindowType.NORMAL &&
+    (window.resizeable || fillsDisplay(window)));
 
 export default class HideTitlebar extends Extension {
   enable() {
     this._settings = this.getSettings();
-    this._tracker = Shell.WindowTracker.get_default();
-    this._tracked = new Map();
-    this._applied = new Set();
-    this._timeouts = new Set();
+    this._windows = new Map();
 
-    this._createdId = global.display.connect('window-created',
-      (_display, window) => this._track(window));
-    this._settingsId = this._settings.connect(`changed::${KEY}`, () => this._checkAll());
+    this._settings.connectObject(`changed::${WINDOWS_KEY}`, () => {
+      this._loadPatterns();
+      [...this._windows.keys()].forEach(window => this._check(window));
+    }, this);
+    this._loadPatterns();
 
+    global.display.connectObject('window-created',
+      (_display, window) => this._track(window), this);
     global.get_window_actors().forEach(actor => this._track(actor.get_meta_window()));
   }
 
   disable() {
-    global.display.disconnect(this._createdId);
-    this._settings.disconnect(this._settingsId);
+    global.display.disconnectObject(this);
+    this._settings.disconnectObject(this);
+    [...this._windows.keys()].forEach(window => this._untrack(window));
 
-    for (const [window, ids] of this._tracked) {
-      ids.forEach(id => attempt(() => window.disconnect(id)));
-    }
-    this._timeouts.forEach(id => GLib.Source.remove(id));
-
+    this._windows = null;
+    this._matches = null;
     this._settings = null;
-    this._tracker = null;
-    this._tracked = null;
-    this._applied = null;
-    this._timeouts = null;
+  }
+
+  _loadPatterns() {
+    this._matches = createNameMatcher(this._settings.get_strv(WINDOWS_KEY));
   }
 
   _track(window) {
-    if (!window || this._tracked.has(window)) {
+    if (!window || this._windows.has(window)) {
       return;
     }
 
-    const check = () => this._check(window);
-    this._tracked.set(window, [
-      window.connect('notify::title', check),
-      window.connect('notify::wm-class', check),
-      window.connect('unmanaged', () => this._untrack(window)),
-    ]);
-
+    this._windows.set(window, { handled: false, timeoutId: 0 });
+    window.connectObject(
+      'notify::title', () => this._check(window),
+      'notify::wm-class', () => this._check(window),
+      'unmanaged', () => this._untrack(window),
+      this);
     this._check(window);
   }
 
   _untrack(window) {
-    this._tracked.delete(window);
-    this._applied.delete(window);
+    const { timeoutId } = this._windows.get(window);
+    if (timeoutId) {
+      GLib.Source.remove(timeoutId);
+    }
+    window.disconnectObject(this);
+    this._windows.delete(window);
   }
 
-  _checkAll() {
-    this._tracked.forEach((_ids, window) => this._check(window));
-  }
-
+  // Each window is handled once, so leaving fullscreen by hand sticks.
   _check(window) {
-    if (this._applied.has(window) || !this._matches(window)) {
+    const state = this._windows.get(window);
+    if (state.handled || !this._matches(windowNames(window))) {
       return;
     }
-    this._applied.add(window);
-    this._applyLater(window);
-  }
 
-  _matches(window) {
-    const patterns = compilePatterns(this._settings.get_strv(KEY));
-    const candidates = this._candidates(window);
-    return patterns.some(regex => candidates.some(candidate => regex.test(candidate)));
-  }
-
-  _candidates(window) {
-    const app = this._tracker.get_window_app(window);
-    const values = [
-      window.get_title(),
-      window.get_wm_class(),
-      window.get_gtk_application_id(),
-      app?.get_id(),
-      app?.get_name(),
-    ];
-    return [...new Set(values.map(normalize).filter(Boolean))];
-  }
-
-  _applyLater(window) {
-    const id = GLib.timeout_add(GLib.PRIORITY_DEFAULT, RUN_DELAY_MS, () => {
-      this._timeouts.delete(id);
-      this._apply(window);
+    state.handled = true;
+    state.timeoutId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, APPLY_DELAY_MS, () => {
+      state.timeoutId = 0;
+      if (canFullscreen(window)) {
+        window.make_fullscreen();
+      }
       return GLib.SOURCE_REMOVE;
     });
-    this._timeouts.add(id);
-  }
-
-  _apply(window) {
-    try {
-      this._hideTitlebar(window);
-    } catch (e) {
-      console.error(`${LOG_PREFIX} failed to hide titlebar: ${e.message}`);
-    }
-  }
-
-  _hideTitlebar(window) {
-    if (isWayland(window)) {
-      window.make_fullscreen();
-      return;
-    }
-
-    const title = window.get_title();
-    if (title) {
-      fullscreenWithWmctrl(title);
-    }
   }
 }

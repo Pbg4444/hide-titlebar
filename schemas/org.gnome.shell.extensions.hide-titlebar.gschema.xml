@@ -3,6 +3,8 @@
   <schema id="org.gnome.shell.extensions.hide-titlebar" path="/org/gnome/shell/extensions/hide-titlebar/">
     <key name="windows" type="as">
       <default>['*Unity*', '*GT: New Horizons*', '*Minecraft*', '*Cleanroom*', '*Divine*', '*VIA*']</default>
+      <summary>Target windows</summary>
+      <description>Windows that lose their titlebar. Each entry is matched against the window's title and WM class and the app's name and desktop ID (with or without .desktop), case-insensitively. * matches any text and ? matches one character.</description>
     </key>
   </schema>
 </schemalist>
